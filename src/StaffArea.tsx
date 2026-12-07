@@ -15,6 +15,7 @@ import MarkSheet from './MarkSheet';
 import PrincipalOverview from './PrincipalOverview';
 import PromoteStudents from './PromoteStudents';
 import StaffAlerts from './StaffAlerts';
+import Challenges from './Challenges';
 import { useSiteName } from './site';
 
 const Owner = lazy(() => import('./Owner'));
@@ -93,7 +94,7 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
   const isPrincipal = role === 'principal';
   const tabs = isPrincipal
     ? ['Overview', 'Teachers', 'School setup', 'Move students up', 'Announcements']
-    : ['Materials', 'Assignments', 'Exams', 'Students', 'Mark sheet', 'Announcements', 'Questions'];
+    : ['Materials', 'Assignments', 'Exams', 'Challenges', 'Students', 'Mark sheet', 'Announcements', 'Questions'];
   const activeTab = tabs.includes(tab) ? tab : tabs[0];
   const myStreams = me ? me.streams.filter((s) => me.myStreamIds.includes(s.id)) : [];
   const firstSubject = (me?.teacher?.subjects || '').split(',')[0].trim();
@@ -159,6 +160,7 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
         )}
         {activeTab === 'Questions' && <TeacherQuestions allStreams={me.streams} />}
         {activeTab === 'Mark sheet' && <MarkSheet streams={myStreams} />}
+        {activeTab === 'Challenges' && <Challenges defaultSubject={firstSubject} />}
       </div>
     );
   } else if (me.role === 'pending') {

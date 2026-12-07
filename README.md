@@ -171,6 +171,10 @@ npm run local
 
 Then open http://localhost:5173. Test mode signs you in with any email address straight away and keeps data in `local-data.json` and files in `local-files/`, never touching the live site. With the test server running, `node local/smoke-test.mjs` runs an automatic check of the main features.
 
+## Inter-school challenges
+
+Teachers set timed multiple-choice quizzes in the **Challenges** tab for learners from every school on the portal. Each challenge waits on the owner page under **Inter-school challenges** until the site owner checks the questions and approves it (or declines it with a reason the teacher sees). Learners take part once, within the time limit, and see a leaderboard of learners (first name and school only) and of schools (by average score). Answers are shown after the challenge closes. Parents can see the leaderboards but cannot take part. There is no messaging between learners.
+
 ## Removing a school and tidying backups
 
 - **Delete a school** that no longer uses the portal: on the owner page, click **Pause school**, then **Delete school** and type the school's name. This removes the principal, teachers, classes, students, materials, assignments, exams, marks and uploaded files of that school only. A safety backup is saved first, and the school name and principal's email become free to register again.

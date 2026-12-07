@@ -78,6 +78,8 @@ const CANONICAL_TABLES = [
   'qbank',
   'parent_checks',
   'parent_check_counts',
+  'challenges',
+  'challenge_entries',
 ];
 
 // ===================== types =====================
@@ -404,6 +406,10 @@ const P = {
   teacherQuestions: (id: string) => `p_q_t_${partKey(id)}`,
   studentQuestions: (id: string) => `p_q_s_${partKey(id)}`,
   teacherBank: (id: string) => `p_bank_${partKey(id)}`,
+  allChallenges: () => 'p_chal_all',
+  teacherChallenges: (id: string) => `p_chal_t_${partKey(id)}`,
+  challengeEntries: (id: string) => `p_chal_e_${partKey(id)}`,
+  studentChallengeEntries: (id: string) => `p_chal_s_${partKey(id)}`,
 };
 
 function chunkItems<T>(items: T[], maxCount = 400, maxBytes = 700000): T[][] {
@@ -1385,6 +1391,14 @@ async function buildFull(writePartitions: boolean): Promise<Snapshot> {
     addPart(P.authorAnnouncements(String(an.authorId || '')), an.id, an.createdAt);
   }
   for (const bq of data.qbank || []) addPart(P.teacherBank(String(bq.teacherId || '')), bq.id, bq.createdAt);
+  for (const c of data.challenges || []) {
+    addPart(P.allChallenges(), c.id, c.createdAt);
+    addPart(P.teacherChallenges(String(c.teacherId || '')), c.id, c.createdAt);
+  }
+  for (const en of data.challenge_entries || []) {
+    addPart(P.challengeEntries(String(en.challengeId || '')), en.id, en.startedAt);
+    addPart(P.studentChallengeEntries(String(en.studentId || '')), en.id, en.startedAt);
+  }
   for (const q of data.questions || []) {
     addPart(P.teacherQuestions(String(q.teacherId || '')), q.id, q.createdAt);
     addPart(P.studentQuestions(String(q.studentId || '')), q.id, q.createdAt);
@@ -1546,6 +1560,220 @@ async function cleanupHousekeeping(): Promise<void> {
   }
 }
 
+// ===================== inter-school challenges =====================
+// Timed multiple-choice quizzes open to learners of every school. The site owner approves each one
+// before other schools see it. Learners appear on leaderboards by first name and school only.
+
+const CHALLENGE_LEVELS = [
+  'Grade 4',
+  'Grade 5',
+  'Grade 6',
+  'Grade 7',
+  'Grade 8',
+  'Grade 9',
+  'Grade 10',
+  'Form 1',
+  'Form 2',
+  'Form 3',
+  'Form 4',
+  'Open to all',
+];
+
+type ChallengeStatus = 'pending' | 'approved' | 'rejected';
+
+type ChallengeRec = {
+  schoolId: string;
+  schoolName: string;
+  teacherId: string;
+  teacherName: string;
+  title: string;
+  subject: string;
+  level: string;
+  instructions: string;
+  startAt: string;
+  endAt: string;
+  minutes: number;
+  questions: Question[];
+  totalMarks: number;
+  status: ChallengeStatus;
+  reviewNote: string;
+  createdAt: string;
+  reviewedAt: string;
+};
+type ChallengeRow = ChallengeRec & { id: string };
+
+type ChallengeEntryRec = {
+  challengeId: string;
+  studentId: string;
+  schoolId: string;
+  schoolName: string;
+  firstName: string;
+  status: 'in_progress' | 'submitted';
+  startedAt: string;
+  deadline: string;
+  submittedAt: string;
+  answers: Record<string, string>;
+  score: number;
+  total: number;
+  seconds: number;
+};
+
+const CHALLENGE_GRACE_MS = 60 * 1000;
+
+function firstNameOf(name: string): string {
+  const first = String(name || '').trim().split(/\s+/)[0] || 'Learner';
+  return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
+}
+
+function challengePhase(c: ChallengeRec): 'upcoming' | 'open' | 'closed' {
+  const now = Date.now();
+  if (now < Date.parse(c.startAt)) return 'upcoming';
+  if (now < Date.parse(c.endAt)) return 'open';
+  return 'closed';
+}
+
+function challengeEntryKey(challengeId: string, studentId: string): string {
+  return `${challengeId}_${studentId}`;
+}
+
+function scoreChallenge(c: ChallengeRec, answers: Record<string, string>): number {
+  let total = 0;
+  for (const q of c.questions) {
+    const a = answers[q.id];
+    if (a !== undefined && a !== '' && Number(a) === q.correct) total += q.marks;
+  }
+  return Math.round(total * 10) / 10;
+}
+
+function cleanChallengeAnswers(c: ChallengeRec, raw: unknown): Record<string, string> {
+  const src = raw && typeof raw === 'object' ? (raw as Rec) : {};
+  const out: Record<string, string> = {};
+  for (const q of c.questions) {
+    const v = src[q.id];
+    if (v === undefined || v === null || v === '') continue;
+    const n = Number(v);
+    if (Number.isInteger(n) && n >= 0 && n < q.options.length) out[q.id] = String(n);
+  }
+  return out;
+}
+
+// What a learner sees: never the correct answers before the challenge closes.
+function publicChallenge(c: ChallengeRow, withQuestions: boolean, reveal: boolean) {
+  return {
+    id: c.id,
+    title: c.title,
+    subject: c.subject,
+    level: c.level,
+    instructions: c.instructions,
+    schoolName: c.schoolName,
+    teacherName: c.teacherName,
+    startAt: c.startAt,
+    endAt: c.endAt,
+    minutes: c.minutes,
+    totalMarks: c.totalMarks,
+    questionCount: c.questions.length,
+    phase: challengePhase(c),
+    questions: withQuestions
+      ? c.questions.map(q => ({ id: q.id, text: q.text, options: q.options, marks: q.marks, ...(reveal ? { correct: q.correct } : {}) }))
+      : undefined,
+  };
+}
+
+async function loadChallenge(id: string): Promise<ChallengeRow | null> {
+  if (!isSafeId(id)) return null;
+  const [c] = await db.get<ChallengeRec>('challenges', [id], { consistent: true });
+  return c ? { ...c, id } : null;
+}
+
+async function listChallenges(): Promise<ChallengeRow[]> {
+  const ids = await listIds(P.allChallenges());
+  return getMany<ChallengeRec>('challenges', ids);
+}
+
+type BoardLearner = { rank: number; firstName: string; schoolName: string; score: number; total: number; seconds: number; me?: boolean };
+type BoardSchool = { rank: number; schoolName: string; entries: number; averagePercent: number; me?: boolean };
+
+// Leaderboard: learners by score (faster time breaks ties), schools by average score.
+async function challengeBoard(c: ChallengeRow): Promise<{ learners: Array<BoardLearner & { studentId: string; schoolId: string }>; schools: Array<BoardSchool & { schoolId: string }>; entries: number }> {
+  const key = `board:${c.id}`;
+  const hit = cacheGet<{ learners: Array<BoardLearner & { studentId: string; schoolId: string }>; schools: Array<BoardSchool & { schoolId: string }>; entries: number }>(key);
+  if (hit) return hit;
+  const entries = (await getMany<ChallengeEntryRec>('challenge_entries', await listIds(P.challengeEntries(c.id)))).filter(
+    e => e.status === 'submitted'
+  );
+  entries.sort((a, b) => b.score - a.score || a.seconds - b.seconds || a.submittedAt.localeCompare(b.submittedAt));
+  let rank = 0;
+  let prev = '';
+  const learners = entries.map((e, i) => {
+    const k = `${e.score}|${e.seconds}`;
+    if (k !== prev) rank = i + 1;
+    prev = k;
+    return { rank, firstName: e.firstName, schoolName: e.schoolName, score: e.score, total: e.total, seconds: e.seconds, studentId: e.studentId, schoolId: e.schoolId };
+  });
+  const bySchool = new Map<string, { schoolName: string; sum: number; n: number }>();
+  for (const e of entries) {
+    const cur = bySchool.get(e.schoolId) || { schoolName: e.schoolName, sum: 0, n: 0 };
+    cur.sum += e.total ? (e.score / e.total) * 100 : 0;
+    cur.n += 1;
+    bySchool.set(e.schoolId, cur);
+  }
+  const schools = [...bySchool.entries()]
+    .map(([schoolId, v]) => ({ schoolId, schoolName: v.schoolName, entries: v.n, averagePercent: Math.round((v.sum / v.n) * 10) / 10, rank: 0 }))
+    .sort((a, b) => b.averagePercent - a.averagePercent || b.entries - a.entries);
+  schools.forEach((sc, i) => (sc.rank = i + 1));
+  const out = { learners, schools, entries: entries.length };
+  cacheSet(key, out);
+  return out;
+}
+
+async function deleteChallenge(id: string): Promise<number> {
+  let n = 0;
+  for (;;) {
+    const page = await db.list<Rec>(P.challengeEntries(id), { limit: 200 });
+    const ids = page.items.map(i => i.id);
+    if (!ids.length) break;
+    const recs = await db.get<ChallengeEntryRec>('challenge_entries', ids);
+    for (let i = 0; i < ids.length; i++) {
+      const r = recs[i];
+      if (r) await wDelete(P.studentChallengeEntries(r.studentId), [ids[i]]);
+    }
+    await wDelete('challenge_entries', ids);
+    await wDelete(P.challengeEntries(id), ids);
+    n += ids.length;
+  }
+  const [c] = await db.get<ChallengeRec>('challenges', [id]);
+  if (c) {
+    await wDelete(P.teacherChallenges(c.teacherId), [id]);
+    await wDelete('challenges', [id]);
+    n += 1;
+  }
+  await wDelete(P.allChallenges(), [id]);
+  cacheDrop(`board:${id}`);
+  return n;
+}
+
+// Removes one learner's challenge entries (used when a school is deleted).
+async function deleteStudentChallengeEntries(studentId: string): Promise<number> {
+  let n = 0;
+  for (;;) {
+    const page = await db.list<Rec>(P.studentChallengeEntries(studentId), { limit: 200 });
+    const ids = page.items.map(i => i.id);
+    if (!ids.length) break;
+    const recs = await db.get<ChallengeEntryRec>('challenge_entries', ids);
+    for (let i = 0; i < ids.length; i++) {
+      const r = recs[i];
+      if (r) {
+        await wDelete(P.challengeEntries(r.challengeId), [ids[i]]);
+        cacheDrop(`board:${r.challengeId}`);
+      }
+    }
+    await wDelete('challenge_entries', ids);
+    await wDelete(P.studentChallengeEntries(studentId), ids);
+    n += ids.length;
+  }
+  return n;
+}
+
 // ===================== deleting a whole school =====================
 
 type SchoolDeleteJob = {
@@ -1652,6 +1880,7 @@ async function deleteRecordsWithFilesAnySchool(table: string, ids: string[]): Pr
 
 async function deleteStudentsOf(ids: string[], job: SchoolDeleteJob, deadline: number): Promise<number> {
   for (const id of ids) {
+    job.removed += await deleteStudentChallengeEntries(id);
     await drainList(P.studentQuestions(id), deadline + 15000, qIds => deleteRecordsWithFiles('questions', qIds, job.schoolId), job);
   }
   return deleteRecordsWithFiles('students', ids, job.schoolId);
@@ -1675,6 +1904,10 @@ async function deleteSchoolStep(job: SchoolDeleteJob): Promise<boolean> {
     if (!(await drainList(P.teacherMaterials(teacherId), deadline, ids => deleteRecordsWithFiles('materials', ids, S), job))) return false;
     if (!(await drainList(P.authorAnnouncements(teacherId), deadline, ids => deleteRecordsWithFiles('announcements', ids, S), job))) return false;
     if (!(await drainList(P.teacherQuestions(teacherId), deadline, ids => deleteRecordsWithFiles('questions', ids, S), job))) return false;
+    for (const cid of await listIds(P.teacherChallenges(teacherId))) {
+      if (Date.now() > deadline) return false;
+      job.removed += await deleteChallenge(cid);
+    }
     if (!(await drainList(P.teacherBank(teacherId), deadline, async ids => {
       await wDelete('qbank', ids);
       return ids.length;
@@ -2243,6 +2476,281 @@ const routes: RouterRoutes = {
       await addToMeta(await getMeta(), info, false);
       await audit(ctx.user?.email || '', 'Backup file uploaded', `${info.records} records`);
       return json({ backup: info });
+    },
+  ],
+
+  // ---------- inter-school challenges ----------
+
+  'GET /api/challenges/levels': [async () => json({ levels: CHALLENGE_LEVELS })],
+
+  'GET /api/teacher/challenges': [
+    requireAuth(),
+    async ctx => {
+      const actor = await staffActor(ctx);
+      if ('statusCode' in actor) return actor;
+      const mine = (await getMany<ChallengeRec>('challenges', await listIds(P.teacherChallenges(actor.userId))))
+        .filter(c => c.teacherId === actor.userId)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const out = [];
+      for (const c of mine) {
+        const board = c.status === 'approved' ? await challengeBoard(c) : null;
+        out.push({ ...publicChallenge(c, false, false), status: c.status, reviewNote: c.reviewNote, entries: board ? board.entries : 0 });
+      }
+      return json({ challenges: out, levels: CHALLENGE_LEVELS });
+    },
+  ],
+
+  'POST /api/teacher/challenges': [
+    requireAuth(),
+    async ctx => {
+      const actor = await staffActor(ctx);
+      if ('statusCode' in actor) return actor;
+      if ((await failCount('challenge', actor.userId)) >= 10) {
+        return error('You have created many challenges in the last hour. Please try again later.', 429);
+      }
+      const b = bodyOf(ctx);
+      const title = str(b.title, 150);
+      const subject = str(b.subject, 80);
+      const level = str(b.level, 40);
+      if (!title) return error('Give the challenge a title.', 400);
+      if (!subject) return error('Enter the subject.', 400);
+      if (!CHALLENGE_LEVELS.includes(level)) return error('Choose the class level the challenge is for.', 400);
+      const start = Date.parse(str(b.startAt, 40));
+      const end = Date.parse(str(b.endAt, 40));
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return error('Set when the challenge opens and closes.', 400);
+      if (end <= start) return error('The closing time must be after the opening time.', 400);
+      if (end <= Date.now()) return error('The closing time has already passed. Choose a later time.', 400);
+      if (end - start > 60 * 24 * 60 * 60 * 1000) return error('A challenge can stay open for at most 60 days.', 400);
+      const minutes = Math.round(Number(b.minutes));
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 180) return error('Set a time limit between 1 and 180 minutes.', 400);
+      const parsed = parseQuestions(b.questions);
+      if (typeof parsed === 'string') return error(parsed, 400);
+      if (parsed.some(q => q.type !== 'mcq')) {
+        return error('Challenges are marked automatically, so every question must be multiple choice.', 400);
+      }
+      if (parsed.length > 50) return error('A challenge can have at most 50 questions.', 400);
+      const totalMarks = Math.round(parsed.reduce((sum, q) => sum + q.marks, 0) * 10) / 10;
+      const school = actor.school!;
+      const id = randomUUID();
+      const rec: ChallengeRec = {
+        schoolId: school.id,
+        schoolName: school.name,
+        teacherId: actor.userId,
+        teacherName: actor.name,
+        title,
+        subject,
+        level,
+        instructions: str(b.instructions, 2000),
+        startAt: new Date(start).toISOString(),
+        endAt: new Date(end).toISOString(),
+        minutes,
+        questions: parsed,
+        totalMarks,
+        status: 'pending',
+        reviewNote: '',
+        createdAt: nowIso(),
+        reviewedAt: '',
+      };
+      const [added] = await wAdd('challenges', [{ id, ...rec }]);
+      if (!added) return error('Could not save the challenge. Please try again.', 500);
+      await addPointers([P.allChallenges(), P.teacherChallenges(actor.userId)], id, rec.createdAt);
+      await recordFail('challenge', actor.userId);
+      await pushTo([await getOwnerUserId()], 'New inter-school challenge to review', `${rec.title} from ${school.name}`);
+      return json({ challenge: { ...publicChallenge({ ...rec, id }, false, false), status: rec.status } });
+    },
+  ],
+
+  'DELETE /api/teacher/challenges/:id': [
+    requireAuth(),
+    async ctx => {
+      const actor = await staffActor(ctx);
+      if ('statusCode' in actor) return actor;
+      const c = await loadChallenge(ctx.params.id);
+      if (!c || c.teacherId !== actor.userId) return error('Challenge not found.', 404);
+      await deleteChallenge(c.id);
+      return json({ ok: true });
+    },
+  ],
+
+  'GET /api/teacher/challenges/:id/board': [
+    requireAuth(),
+    async ctx => {
+      const actor = await getActor(ctx);
+      const c = await loadChallenge(ctx.params.id);
+      if (!c) return error('Challenge not found.', 404);
+      const allowed = actor.isOwner || c.teacherId === actor.userId || (c.status === 'approved' && !!actor.school && actor.school.status === 'approved');
+      if (!allowed) return error('Challenge not found.', 404);
+      const board = await challengeBoard(c);
+      const mySchool = actor.school ? actor.school.id : '';
+      return json({
+        challenge: publicChallenge(c, true, true),
+        entries: board.entries,
+        learners: board.learners.slice(0, 100).map(({ studentId, schoolId, ...l }) => ({ ...l, me: schoolId === mySchool })),
+        schools: board.schools.map(({ schoolId, ...sc }) => ({ ...sc, me: schoolId === mySchool })),
+      });
+    },
+  ],
+
+  'GET /api/owner/challenges': [
+    requireAuth(),
+    requireOwner,
+    async () => {
+      const all = (await listChallenges()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      return json({
+        challenges: all.slice(0, 200).map(c => ({ ...publicChallenge(c, true, true), status: c.status, reviewNote: c.reviewNote, createdAt: c.createdAt })),
+      });
+    },
+  ],
+
+  'POST /api/owner/challenges/:id': [
+    requireAuth(),
+    requireOwner,
+    async ctx => {
+      const c = await loadChallenge(ctx.params.id);
+      if (!c) return error('Challenge not found.', 404);
+      const b = bodyOf(ctx);
+      if (b.remove === true) {
+        await deleteChallenge(c.id);
+        await audit(ctx.user?.email || '', 'Challenge removed', `${c.title} (${c.schoolName})`);
+        return json({ ok: true, removed: true });
+      }
+      const status = b.status === 'approved' ? 'approved' : b.status === 'rejected' ? 'rejected' : '';
+      if (!status) return error('Choose approve or decline.', 400);
+      const reviewNote = str(b.note, 500);
+      await wUpdate('challenges', [{ id: c.id, record: { status, reviewNote, reviewedAt: nowIso() } }], { patch: true });
+      cacheDrop(`board:${c.id}`);
+      await audit(ctx.user?.email || '', status === 'approved' ? 'Challenge approved' : 'Challenge declined', `${c.title} (${c.schoolName})`);
+      await pushTo(
+        [c.teacherId],
+        status === 'approved' ? 'Your challenge was approved' : 'Your challenge was not approved',
+        status === 'approved' ? `${c.title} is now open to learners from all schools.` : reviewNote || c.title
+      );
+      return json({ ok: true, status });
+    },
+  ],
+
+  'POST /api/student/challenges': [
+    async ctx => {
+      const student = await studentFromToken(str(bodyOf(ctx).token, 200));
+      if (!student) return sessionError();
+      const since = Date.now() - 60 * 24 * 60 * 60 * 1000;
+      const list = (await listChallenges())
+        .filter(c => c.status === 'approved' && Date.parse(c.endAt) >= since)
+        .sort((a, b) => a.startAt.localeCompare(b.startAt));
+      const keys = list.map(c => challengeEntryKey(c.id, student.id));
+      const entries: Array<ChallengeEntryRec | null> = [];
+      for (let i = 0; i < keys.length; i += 100) entries.push(...(await db.get<ChallengeEntryRec>('challenge_entries', keys.slice(i, i + 100))));
+      return json({
+        challenges: list.map((c, i) => {
+          const e = entries[i];
+          return {
+            ...publicChallenge(c, false, false),
+            mine: e
+              ? { status: e.status, score: e.status === 'submitted' ? e.score : null, total: e.total, deadline: e.deadline }
+              : null,
+          };
+        }),
+        serverNow: nowIso(),
+      });
+    },
+  ],
+
+  'POST /api/student/challenges/:id/start': [
+    async ctx => {
+      const student = await studentFromToken(str(bodyOf(ctx).token, 200));
+      if (!student) return sessionError();
+      const c = await loadChallenge(ctx.params.id);
+      if (!c || c.status !== 'approved') return error('Challenge not found.', 404);
+      const key = challengeEntryKey(c.id, student.id);
+      const [existing] = await db.get<ChallengeEntryRec>('challenge_entries', [key], { consistent: true });
+      if (existing && existing.status === 'submitted') return error('You have already taken part in this challenge.', 400);
+      if (!existing) {
+        const phase = challengePhase(c);
+        if (phase === 'upcoming') return error('This challenge has not opened yet.', 400);
+        if (phase === 'closed') return error('This challenge has closed.', 400);
+        const now = Date.now();
+        const deadline = Math.min(now + c.minutes * 60 * 1000, Date.parse(c.endAt));
+        const rec: ChallengeEntryRec = {
+          challengeId: c.id,
+          studentId: student.id,
+          schoolId: student.schoolId,
+          schoolName: student.schoolName,
+          firstName: firstNameOf(student.name),
+          status: 'in_progress',
+          startedAt: new Date(now).toISOString(),
+          deadline: new Date(deadline).toISOString(),
+          submittedAt: '',
+          answers: {},
+          score: 0,
+          total: c.totalMarks,
+          seconds: 0,
+        };
+        const [added] = await wAdd('challenge_entries', [{ id: key, ...rec }]);
+        if (added) {
+          await addPointers([P.challengeEntries(c.id), P.studentChallengeEntries(student.id)], key, rec.startedAt);
+        }
+      }
+      const [entry] = await db.get<ChallengeEntryRec>('challenge_entries', [key], { consistent: true });
+      if (!entry) return error('Could not start the challenge. Please try again.', 500);
+      return json({ challenge: publicChallenge(c, true, false), deadline: entry.deadline, answers: entry.answers || {}, serverNow: nowIso() });
+    },
+  ],
+
+  'POST /api/student/challenges/:id/submit': [
+    async ctx => {
+      const b = bodyOf(ctx);
+      const student = await studentFromToken(str(b.token, 200));
+      if (!student) return sessionError();
+      const c = await loadChallenge(ctx.params.id);
+      if (!c || c.status !== 'approved') return error('Challenge not found.', 404);
+      const key = challengeEntryKey(c.id, student.id);
+      const [entry] = await db.get<ChallengeEntryRec>('challenge_entries', [key], { consistent: true });
+      if (!entry) return error('Start the challenge first.', 400);
+      if (entry.status === 'submitted') return json({ score: entry.score, total: entry.total, already: true });
+      const answers = cleanChallengeAnswers(c, b.answers);
+      const now = Date.now();
+      const late = now > Date.parse(entry.deadline) + CHALLENGE_GRACE_MS;
+      // Answers arriving after the time limit (plus a minute for slow connections) are not counted.
+      const counted = late ? {} : answers;
+      const score = scoreChallenge(c, counted);
+      const finishedAt = late ? Date.parse(entry.deadline) : Math.min(now, Date.parse(entry.deadline));
+      const patch = {
+        status: 'submitted' as const,
+        answers: counted,
+        score,
+        total: c.totalMarks,
+        submittedAt: new Date(finishedAt).toISOString(),
+        seconds: Math.max(1, Math.round((finishedAt - Date.parse(entry.startedAt)) / 1000)),
+      };
+      const [ok] = await wUpdate('challenge_entries', [{ id: key, record: patch, if: { status: 'in_progress' } }], { patch: true });
+      if (!ok) {
+        const [again] = await db.get<ChallengeEntryRec>('challenge_entries', [key], { consistent: true });
+        return json({ score: again ? again.score : score, total: c.totalMarks, already: true });
+      }
+      cacheDrop(`board:${c.id}`);
+      await bumpUsage(student.schoolId, 'submissions');
+      return json({ score, total: c.totalMarks, late });
+    },
+  ],
+
+  'POST /api/student/challenges/:id/board': [
+    async ctx => {
+      const student = await studentFromToken(str(bodyOf(ctx).token, 200));
+      if (!student) return sessionError();
+      const c = await loadChallenge(ctx.params.id);
+      if (!c || c.status !== 'approved') return error('Challenge not found.', 404);
+      const board = await challengeBoard(c);
+      const mine = board.learners.find(l => l.studentId === student.id) || null;
+      const closed = challengePhase(c) === 'closed';
+      const [entry] = await db.get<ChallengeEntryRec>('challenge_entries', [challengeEntryKey(c.id, student.id)]);
+      return json({
+        challenge: publicChallenge(c, closed, closed),
+        entries: board.entries,
+        learners: board.learners.slice(0, 50).map(({ studentId, schoolId, ...l }) => ({ ...l, me: studentId === student.id })),
+        schools: board.schools.map(({ schoolId, ...sc }) => ({ ...sc, me: schoolId === student.schoolId })),
+        myRank: mine ? mine.rank : null,
+        myAnswers: closed && entry && entry.status === 'submitted' ? entry.answers : null,
+      });
     },
   ],
 
@@ -3555,6 +4063,19 @@ const routes: RouterRoutes = {
         });
       }
 
+      const challenges = (await listChallenges()).filter(c => c.status === 'approved' && c.reviewedAt >= since);
+      challenges.forEach(c =>
+        items.push({
+          id: `ch-${c.id}`,
+          title: `New inter-school challenge: ${c.title}`,
+          body: `${c.subject} · ${c.level} · set by ${c.schoolName}`,
+          at: c.reviewedAt,
+          tab: 'challenges',
+          when: c.startAt,
+          whenLabel: 'Opens',
+        })
+      );
+
       const annPtrs = (await listPointers(P.streamAnnouncements(sid))).filter(p => p.createdAt >= since);
       const anns = await getMany<AnnouncementRec>('announcements', annPtrs.map(p => p.id).slice(-25));
       anns.forEach(an =>
@@ -4468,6 +4989,8 @@ for (const key of [
   'POST /api/student/uploads/part',
   'POST /api/student/uploads/sign',
   'POST /api/student/parent-pin',
+  'POST /api/student/challenges/:id/start',
+  'POST /api/student/challenges/:id/submit',
 ]) {
   const chain = routes[key];
   if (chain) routes[key] = [...chain.slice(0, -1), parentBlock, chain[chain.length - 1]];

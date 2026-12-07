@@ -6,6 +6,7 @@ import { setSiteName, useSiteName } from './site';
 import OwnerBackups, { SecurityLog } from './OwnerBackups';
 import UsageSummary from './UsageSummary';
 import MoveFiles from './MoveFiles';
+import OwnerChallenges from './OwnerChallenges';
 
 type SchoolStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
@@ -260,6 +261,8 @@ export default function Owner() {
       </div>
 
       <SiteNameCard />
+
+      <OwnerChallenges />
 
       <OwnerBackups />
 

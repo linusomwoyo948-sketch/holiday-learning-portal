@@ -12,6 +12,7 @@ import NotificationBell from './NotificationBell';
 import ParentPinCard from './ParentPinCard';
 import QuestionBox from './QuestionBox';
 import ExamTaker from './ExamTaker';
+import StudentChallenges from './StudentChallenges';
 import { useSiteName } from './site';
 
 type Props = {
@@ -20,7 +21,7 @@ type Props = {
   onSignOut: () => void;
 };
 
-type Tab = 'materials' | 'assignments' | 'exams' | 'report' | 'notices';
+type Tab = 'materials' | 'assignments' | 'exams' | 'challenges' | 'report' | 'notices';
 
 export default function StudentHome({ session, schoolName, onSignOut }: Props) {
   const siteName = useSiteName();
@@ -97,6 +98,7 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
     { key: 'materials', label: 'Learning materials' },
     { key: 'assignments', label: 'Assignments' },
     { key: 'exams', label: 'Exams' },
+    { key: 'challenges', label: 'Challenges' },
     { key: 'report', label: 'Report card' },
     { key: 'notices', label: 'Notices' },
   ];
@@ -111,6 +113,8 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
         <ReportCard session={session} onExpired={onSignOut} />
       </div>
     );
+  } else if (tab === 'challenges') {
+    body = <StudentChallenges session={session} onExpired={onSignOut} />;
   } else if (tab === 'notices') {
     body = <StudentNotices session={session} onExpired={onSignOut} />;
   } else if (tab === 'exams' && reviewId) {
