@@ -5,6 +5,7 @@ import { Alert, Btn, Card, inputCls, labelCls, Spinner, TopBar } from './ui';
 import ReportCard from './ReportCard';
 import StudentNotices from './StudentNotices';
 import StudentChallenges from './StudentChallenges';
+import WelcomeBanner from './WelcomeBanner';
 import { useSiteName } from './site';
 
 type Tab = 'report' | 'assignments' | 'exams' | 'challenges' | 'notices';
@@ -453,7 +454,11 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
         }
       />
       <main className='mx-auto max-w-5xl px-4 py-6'>
-        <div className='flex items-start gap-2 rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-900'>
+        <WelcomeBanner
+          title={`Following ${session.name || 'your child'}’s holiday learning`}
+          subtitle={session.streamName}
+        />
+        <div className='mt-4 flex items-start gap-2 rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-900'>
           <Eye className='mt-0.5 h-4 w-4 shrink-0' />
           You are following {session.name || 'your child'}’s work. Please check each assignment and confirm whether it
           is done. You cannot submit work or change marks.

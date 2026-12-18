@@ -13,6 +13,7 @@ import ParentPinCard from './ParentPinCard';
 import QuestionBox from './QuestionBox';
 import ExamTaker from './ExamTaker';
 import StudentChallenges from './StudentChallenges';
+import WelcomeBanner from './WelcomeBanner';
 import { useSiteName } from './site';
 
 type Props = {
@@ -200,12 +201,10 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
         }
       />
       <main className='mx-auto max-w-5xl px-4 py-6'>
-        <div>
-          <h1 className='text-xl font-bold text-slate-900'>Welcome, {session.name || 'student'}</h1>
-          <p className='text-sm text-slate-600'>
-            Admission no. {session.admissionNo} · {session.streamName}
-          </p>
-        </div>
+        <WelcomeBanner
+          title={`Welcome, ${session.name || 'student'}`}
+          subtitle={`Admission no. ${session.admissionNo} · ${session.streamName}`}
+        />
         <nav className='mb-6 mt-4 flex gap-1 overflow-x-auto border-b border-slate-200'>
           {tabs.map((t) => (
             <button
