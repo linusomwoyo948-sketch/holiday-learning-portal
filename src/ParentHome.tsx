@@ -442,7 +442,7 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
   ];
 
   return (
-    <div className='min-h-screen'>
+    <div className='parent-bg min-h-screen'>
       <TopBar
         title={session.schoolName || siteName}
         subtitle={`Parent view · ${session.name || session.admissionNo} · ${session.streamName}`}
@@ -455,11 +455,11 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
       />
       <main className='mx-auto max-w-5xl px-4 py-6'>
         <WelcomeBanner
-          parent
           title={`Following ${session.name || 'your child'}’s holiday learning`}
           subtitle={session.streamName}
         />
-        <div className='mt-4 flex items-start gap-2 rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-900'>
+        <div className='page-panel'>
+        <div className='flex items-start gap-2 rounded-lg bg-sky-50 px-3 py-2 text-sm text-sky-900'>
           <Eye className='mt-0.5 h-4 w-4 shrink-0' />
           You are following {session.name || 'your child'}’s work. Please check each assignment and confirm whether it
           is done. You cannot submit work or change marks.
@@ -483,6 +483,7 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
         {tab === 'exams' && <ParentExams session={session} onExpired={onSignOut} />}
         {tab === 'challenges' && <StudentChallenges session={session} onExpired={onSignOut} readOnly />}
         {tab === 'notices' && <StudentNotices session={session} onExpired={onSignOut} />}
+        </div>
       </main>
     </div>
   );

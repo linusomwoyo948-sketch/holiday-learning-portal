@@ -179,7 +179,7 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
   }
 
   return (
-    <div className='min-h-screen'>
+    <div className='learner-bg min-h-screen'>
       <TopBar
         title={schoolName || siteName}
         subtitle={`${session.name || session.admissionNo} · ${session.streamName}`}
@@ -205,7 +205,8 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
           title={`Welcome, ${session.name || 'student'}`}
           subtitle={`Admission no. ${session.admissionNo} · ${session.streamName}`}
         />
-        <nav className='mb-6 mt-4 flex gap-1 overflow-x-auto border-b border-slate-200'>
+        <div className='page-panel'>
+        <nav className='mb-6 flex gap-1 overflow-x-auto border-b border-slate-200'>
           {tabs.map((t) => (
             <button
               key={t.key}
@@ -225,6 +226,7 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
           ))}
         </nav>
         {body}
+        </div>
       </main>
     </div>
   );
