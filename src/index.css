@@ -14,3 +14,20 @@ body {
     sans-serif;
 }
 
+
+/* Home page background picture, tinted dark so the sign-in boxes stay easy to read.
+   Phones get a smaller copy of the picture to save mobile data. */
+.home-bg {
+  background-color: #0b1a3a;
+  background-image: linear-gradient(rgba(6, 16, 42, 0.62), rgba(6, 16, 42, 0.78)), url('/home-background-small.webp');
+  background-size: cover;
+  background-position: 30% center;
+  background-repeat: no-repeat;
+}
+@media (min-width: 1024px) {
+  .home-bg {
+    background-image: linear-gradient(rgba(6, 16, 42, 0.55), rgba(6, 16, 42, 0.72)), url('/home-background.webp');
+    background-position: center;
+    background-attachment: fixed;
+  }
+}

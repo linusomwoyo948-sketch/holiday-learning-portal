@@ -168,12 +168,12 @@ export default function Portal() {
   }
 
   return (
-    <div className='min-h-screen'>
+    <div className='home-bg min-h-screen'>
       <TopBar title={siteName} subtitle='Keep learning through the holidays' />
       <main className='mx-auto max-w-5xl px-4 py-8'>
         <div className='mb-8 max-w-2xl'>
-          <h1 className='text-2xl font-bold text-slate-900 sm:text-3xl'>Holiday learning from your own teachers</h1>
-          <p className='mt-2 text-slate-600'>
+          <h1 className='text-2xl font-bold text-white drop-shadow sm:text-3xl'>Holiday learning from your own teachers</h1>
+          <p className='mt-2 text-slate-100 drop-shadow'>
             Schools use this portal to share notes, revision work and timed exams with their students during the
             holidays.
           </p>
@@ -312,7 +312,7 @@ export default function Portal() {
             </div>
           </Card>
         </div>
-        <footer className='mt-10 flex flex-wrap gap-4 text-xs text-slate-500'>
+        <footer className='mt-10 flex flex-wrap gap-4 text-xs text-slate-200'>
           <a href='/privacy.html' className='hover:underline'>
             Privacy policy
           </a>
