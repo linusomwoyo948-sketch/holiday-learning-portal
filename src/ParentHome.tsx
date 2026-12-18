@@ -455,6 +455,7 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
       />
       <main className='mx-auto max-w-5xl px-4 py-6'>
         <WelcomeBanner
+          parent
           title={`Following ${session.name || 'your child'}’s holiday learning`}
           subtitle={session.streamName}
         />

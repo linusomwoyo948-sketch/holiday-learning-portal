@@ -46,3 +46,16 @@ body {
       url('/welcome-banner.webp');
   }
 }
+
+/* Parent page: the parents-invigilating picture. */
+.welcome-banner.parent-banner {
+  background-image: linear-gradient(90deg, rgba(6, 16, 42, 0.88) 0%, rgba(6, 16, 42, 0.55) 55%, rgba(6, 16, 42, 0.2) 100%),
+    url('/parent-banner-small.webp');
+  background-position: 55% 40%;
+}
+@media (min-width: 768px) {
+  .welcome-banner.parent-banner {
+    background-image: linear-gradient(90deg, rgba(6, 16, 42, 0.88) 0%, rgba(6, 16, 42, 0.5) 50%, rgba(6, 16, 42, 0.1) 100%),
+      url('/parent-banner.webp');
+  }
+}
