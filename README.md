@@ -186,3 +186,25 @@ Teachers set timed multiple-choice quizzes in the **Challenges** tab for learner
 - Free Supabase projects include 500 MB of database and 1 GB of file storage. The owner page shows weekly usage. Upgrade the Supabase plan if many schools upload large files.
 - The database and file store are locked, so browsers can never read them directly. Only the server functions (using the Secret key) can, and files are shared through links that expire after a few hours.
 - Never put the Secret key in the code or share it in chat. If it leaks, create a new one in Supabase and update it in Netlify.
+
+## School subscriptions (M-Pesa through MegaPay)
+
+Principals pay monthly or yearly from the **Subscription** tab. They get an M-Pesa PIN prompt on their phone, and MegaPay pays the money into the bank account linked to the MegaPay account. This is the same MegaPay setup as Safiri Booking.
+
+To connect it, add these under Netlify > Site configuration > Environment variables (the same values as Safiri Booking), then deploy:
+
+| Name | Value |
+| --- | --- |
+| `MEGAPAY_API_KEY` | MegaPay API key (Linked Accounts page in MegaPay) |
+| `MEGAPAY_EMAIL` | MegaPay login email |
+
+Payments are confirmed with MegaPay server to server before a school is marked paid. The portal checks each payment itself, so no MegaPay webhook is needed (the account's webhook can stay pointed at Safiri Booking).
+
+The site owner sets everything on the owner page under **School subscriptions**:
+- monthly and yearly prices;
+- free days for each new school, and free days for schools already on the portal when payment is first required;
+- **Require payment**: off by default. While it is off, every approved school stays open.
+
+When a school's free or paid period ends, its teachers, learners and parents cannot use the portal until the principal renews. Nothing is deleted. A payment made early starts when the current period ends. The owner can add free days to any school. Principals get phone reminders 7, 3 and 1 days before the end date, and when it ends.
+
+Test: `node local/billing-test.mjs` against an empty local test server. Payments are simulated there, and a phone number ending in 1 simulates a cancelled payment.

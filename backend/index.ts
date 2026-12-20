@@ -13,6 +13,8 @@ import {
 } from '../server/platform';
 import type { RouterContext, RouterMiddleware, RouterResponse, RouterRoutes } from '../server/platform';
 import { createHash, randomUUID } from 'node:crypto';
+import { initiateStk, transactionStatus, normPhone, mpesaReady, megapayConfigured, simulated } from '../server/megapay';
+import type { MpesaStatus } from '../server/megapay';
 
 // ===================== configuration =====================
 
@@ -80,6 +82,7 @@ const CANONICAL_TABLES = [
   'parent_check_counts',
   'challenges',
   'challenge_entries',
+  'sub_payments',
 ];
 
 // ===================== types =====================
@@ -99,6 +102,8 @@ type SchoolRec = {
   status: SchoolStatus;
   createdAt: string;
   decidedAt: string;
+  trialUntil?: string;
+  paidUntil?: string;
 };
 type SchoolRow = SchoolRec & { id: string };
 type IndexRec = { schoolId: string };
@@ -410,6 +415,8 @@ const P = {
   teacherChallenges: (id: string) => `p_chal_t_${partKey(id)}`,
   challengeEntries: (id: string) => `p_chal_e_${partKey(id)}`,
   studentChallengeEntries: (id: string) => `p_chal_s_${partKey(id)}`,
+  schoolPayments: (id: string) => `p_subpay_s_${partKey(id)}`,
+  allPayments: () => 'p_subpay_all',
 };
 
 function chunkItems<T>(items: T[], maxCount = 400, maxBytes = 700000): T[][] {
@@ -908,6 +915,220 @@ async function getStreams(schoolId: string): Promise<Array<{ id: string; name: s
   return sortStreams(items).map(s => ({ id: s.id, name: s.name }));
 }
 
+
+// ===================== subscriptions =====================
+// Schools pay monthly or yearly by M-Pesa (through MegaPay, into the site owner's bank account).
+// While payments are switched off by the site owner, every approved school stays open.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BILLING_ID = 'billing';
+const EXPIRED_LEARNER = 'This school’s subscription has ended. Please ask your school to renew it.';
+const EXPIRED_STAFF = 'Your school’s subscription has ended. The principal can renew it from the Subscription tab.';
+const EXPIRED_PRINCIPAL = 'Your school’s subscription has ended. Renew it from the Subscription tab to continue.';
+
+type BillingSettings = {
+  monthly: number;
+  yearly: number;
+  trialDays: number;
+  startDays: number;
+  enforced: boolean;
+  startedAt: string;
+};
+const DEFAULT_BILLING: BillingSettings = { monthly: 0, yearly: 0, trialDays: 14, startDays: 30, enforced: false, startedAt: '' };
+
+type SubPlan = 'month' | 'year';
+type SubPaymentRec = {
+  schoolId: string;
+  schoolName: string;
+  plan: SubPlan | 'free';
+  amount: number;
+  phone: string;
+  method: 'mpesa' | 'owner';
+  checkoutId: string;
+  status: 'pending' | 'paid' | 'failed';
+  receipt: string;
+  message: string;
+  days: number;
+  by: string;
+  createdAt: string;
+  paidAt: string;
+  paidUntil: string;
+};
+type SubPaymentRow = SubPaymentRec & { id: string };
+type SubInfo = { required: boolean; active: boolean; until: string; daysLeft: number; free: boolean };
+
+async function getBilling(fresh = false): Promise<BillingSettings> {
+  if (!fresh) {
+    const hit = cacheGet<BillingSettings>('billing');
+    if (hit) return hit;
+  }
+  const [r] = await db.get<Partial<BillingSettings>>('settings', [BILLING_ID], { consistent: true });
+  const b = { ...DEFAULT_BILLING, ...(r || {}) } as BillingSettings;
+  cacheSet('billing', b);
+  return b;
+}
+
+function msOf(iso: string | undefined): number {
+  const t = iso ? new Date(iso).getTime() : 0;
+  return Number.isFinite(t) ? t : 0;
+}
+
+function subInfo(school: SchoolRow | null, b: BillingSettings): SubInfo {
+  if (!school) return { required: false, active: true, until: '', daysLeft: 0, free: false };
+  const trial = msOf(school.trialUntil);
+  const paid = msOf(school.paidUntil);
+  let untilMs = Math.max(trial, paid);
+  if (!untilMs && b.enforced) untilMs = (msOf(b.startedAt) || Date.now()) + b.startDays * DAY_MS;
+  const until = untilMs ? new Date(untilMs).toISOString() : '';
+  const left = untilMs - Date.now();
+  if (!b.enforced) return { required: false, active: true, until, daysLeft: untilMs ? Math.max(0, Math.ceil(left / DAY_MS)) : 0, free: paid < trial };
+  return { required: true, active: left > 0, until, daysLeft: Math.max(0, Math.ceil(left / DAY_MS)), free: paid < untilMs };
+}
+
+async function schoolSub(school: SchoolRow | null): Promise<SubInfo> {
+  return subInfo(school, await getBilling());
+}
+
+function addPlan(fromMs: number, plan: SubPlan): string {
+  const d = new Date(fromMs);
+  if (plan === 'year') d.setUTCFullYear(d.getUTCFullYear() + 1);
+  else d.setUTCMonth(d.getUTCMonth() + 1);
+  return d.toISOString();
+}
+
+// Moves the school's paid-until date forward. A paid period starts when the current one ends.
+async function extendSchool(schoolId: string, next: (baseMs: number) => string): Promise<string> {
+  const b = await getBilling();
+  for (let i = 0; i < 5; i++) {
+    const school = await getSchool(schoolId, true);
+    if (!school) throw new Error('School not found.');
+    const info = subInfo(school, b);
+    const base = Math.max(Date.now(), msOf(school.trialUntil), msOf(school.paidUntil), b.enforced ? msOf(info.until) : 0);
+    const until = next(base);
+    const [ok] = await wUpdate('schools', [{ id: schoolId, record: { paidUntil: until }, if: { paidUntil: school.paidUntil } }], {
+      patch: true,
+    });
+    dropSchool(schoolId);
+    if (ok) return until;
+    await sleep(150);
+  }
+  throw new Error('Could not update the school. Try again.');
+}
+
+async function loadPayment(id: string): Promise<SubPaymentRow | null> {
+  if (!isSafeId(id)) return null;
+  const [p] = await db.get<SubPaymentRec>('sub_payments', [id], { consistent: true });
+  return p ? { ...p, id } : null;
+}
+
+async function paymentsIn(table: string, limit: number): Promise<SubPaymentRow[]> {
+  const ptrs = (await listPointers(table)).sort(byNewest).slice(0, limit);
+  const rows = await getMany<SubPaymentRec>('sub_payments', ptrs.map(p => p.id));
+  return rows.sort(byNewest);
+}
+
+function maskPhone(p: string): string {
+  return p && p.length > 6 ? `${p.slice(0, 6)}***${p.slice(-3)}` : p;
+}
+
+function publicPayment(p: SubPaymentRow) {
+  return {
+    id: p.id,
+    schoolId: p.schoolId,
+    schoolName: p.schoolName,
+    plan: p.plan,
+    amount: p.amount,
+    phone: maskPhone(p.phone),
+    method: p.method,
+    status: p.status,
+    receipt: p.receipt,
+    message: p.message,
+    days: p.days,
+    createdAt: p.createdAt,
+    paidAt: p.paidAt,
+    paidUntil: p.paidUntil,
+  };
+}
+
+// Asks MegaPay whether a waiting payment went through, and records the result once.
+async function settlePayment(p: SubPaymentRow): Promise<SubPaymentRow> {
+  if (p.status !== 'pending' || p.method !== 'mpesa' || !p.checkoutId) return p;
+  let r: MpesaStatus;
+  try {
+    r = await transactionStatus(p.checkoutId, p.amount);
+  } catch (e) {
+    console.error('payment check failed', e);
+    return p;
+  }
+  if (r.state === 'pending') {
+    if (Date.now() - msOf(p.createdAt) < DAY_MS) return p;
+    r = { state: 'failed', message: 'The payment was not completed.' };
+  }
+  if (r.state === 'paid' && r.amount !== undefined && Number.isFinite(r.amount) && r.amount + 0.5 < p.amount) {
+    const message = `M-Pesa received KES ${r.amount}, less than the price of KES ${p.amount}. The site owner will contact you.`;
+    const [ok] = await wUpdate(
+      'sub_payments',
+      [{ id: p.id, record: { status: 'failed', message, receipt: r.receipt || '' }, if: { status: 'pending' } }],
+      { patch: true }
+    );
+    if (ok) {
+      await audit('M-Pesa', 'Subscription payment too small', `${p.schoolName}: ${message} ${r.receipt || ''}`);
+      await pushTo([await getOwnerUserId()], 'Payment needs checking', `${p.schoolName} paid less than the price.`);
+    }
+    return (await loadPayment(p.id)) || p;
+  }
+  if (r.state === 'failed') {
+    await wUpdate('sub_payments', [{ id: p.id, record: { status: 'failed', message: r.message }, if: { status: 'pending' } }], {
+      patch: true,
+    });
+    return (await loadPayment(p.id)) || p;
+  }
+  const paidAt = nowIso();
+  const [ok] = await wUpdate(
+    'sub_payments',
+    [{ id: p.id, record: { status: 'paid', receipt: r.receipt || '', message: 'Paid', paidAt }, if: { status: 'pending' } }],
+    { patch: true }
+  );
+  if (!ok) return (await loadPayment(p.id)) || p;
+  try {
+    const until = await extendSchool(p.schoolId, base => addPlan(base, p.plan as SubPlan));
+    await wUpdate('sub_payments', [{ id: p.id, record: { paidUntil: until } }], { patch: true });
+    await audit('M-Pesa', 'Subscription paid', `${p.schoolName}: KES ${p.amount} (${p.plan === 'year' ? 'year' : 'month'}) ${r.receipt || ''}`);
+    await pushTo([await getOwnerUserId()], 'Subscription payment received', `${p.schoolName} paid KES ${p.amount}.`);
+  } catch (e) {
+    console.error('could not extend school after payment', e);
+    await audit('M-Pesa', 'Payment received but school NOT extended', `${p.schoolName}: KES ${p.amount} ${r.receipt || ''}. Add the days by hand.`);
+  }
+  return (await loadPayment(p.id)) || p;
+}
+
+async function billingPrincipal(ctx: Ctx): Promise<PrincipalActor | Resp> {
+  const a = await getActor(ctx);
+  if (!a.principalSchool || a.principalSchool.status !== 'approved') {
+    return error('Only the principal of an approved school can manage the subscription.', 403);
+  }
+  return a as PrincipalActor;
+}
+
+// Runs every night: confirms any waiting payments and reminds principals before the end date.
+async function billingNightly(): Promise<void> {
+  const pending = (await paymentsIn(P.allPayments(), 200)).filter(p => p.status === 'pending');
+  for (const p of pending.slice(0, 40)) await settlePayment(p);
+  const b = await getBilling(true);
+  if (!b.enforced) return;
+  for (const raw of await scanAll('schools')) {
+    const school = raw as unknown as SchoolRow;
+    if (school.status !== 'approved' || !school.principalUserId) continue;
+    const info = subInfo(school, b);
+    if (info.active && [7, 3, 1].includes(info.daysLeft)) {
+      const when = info.daysLeft === 1 ? 'tomorrow' : `in ${info.daysLeft} days`;
+      await pushTo([school.principalUserId], 'Subscription ending soon', `${school.name}'s subscription ends ${when}. Renew it from the Subscription tab.`);
+    } else if (!info.active && Date.now() - msOf(info.until) < DAY_MS) {
+      await pushTo([school.principalUserId], 'Subscription ended', `${school.name}'s subscription has ended. Renew it from the Subscription tab.`);
+    }
+  }
+}
+
 // ===================== who is calling =====================
 
 async function getActor(ctx: Ctx): Promise<Actor> {
@@ -963,6 +1184,7 @@ async function principalActor(ctx: Ctx): Promise<PrincipalActor | Resp> {
   if (!a.principalSchool || a.principalSchool.status !== 'approved') {
     return error('Only an approved principal can do this.', 403);
   }
+  if (!(await schoolSub(a.principalSchool)).active) return error(EXPIRED_PRINCIPAL, 403);
   return a as PrincipalActor;
 }
 
@@ -975,6 +1197,7 @@ async function staffActor(ctx: Ctx): Promise<Actor | Resp> {
     );
   }
   if (actor.teacher && actor.teacher.status === 'approved' && actor.school && actor.school.status === 'approved') {
+    if (!(await schoolSub(actor.school)).active) return error(EXPIRED_STAFF, 403);
     return actor;
   }
   return error('Your teacher account has not been approved by the principal yet.', 403);
@@ -1057,6 +1280,7 @@ async function loadStudentSession(token: string, hashed: string): Promise<Studen
   if (!student) return null;
   const school = await getSchool(schoolIdOf(student));
   if (!school || school.status !== 'approved') return null;
+  if (!(await schoolSub(school)).active) return null;
   return {
     ...student,
     id: session.studentId,
@@ -1247,8 +1471,13 @@ async function syncStreamPointers(
 
 async function announcerActor(ctx: Ctx): Promise<Actor | Resp> {
   const a = await getActor(ctx);
-  if (a.principalSchool && a.principalSchool.status === 'approved') return a;
-  if (a.teacher && a.teacher.status === 'approved' && a.school && a.school.status === 'approved') return a;
+  const open = async (school: SchoolRow) => (await schoolSub(school)).active;
+  if (a.principalSchool && a.principalSchool.status === 'approved') {
+    return (await open(a.principalSchool)) ? a : error(EXPIRED_PRINCIPAL, 403);
+  }
+  if (a.teacher && a.teacher.status === 'approved' && a.school && a.school.status === 'approved') {
+    return (await open(a.school)) ? a : error(EXPIRED_STAFF, 403);
+  }
   return error('Only approved teachers and principals can post announcements.', 403);
 }
 
@@ -1398,6 +1627,10 @@ async function buildFull(writePartitions: boolean): Promise<Snapshot> {
   for (const en of data.challenge_entries || []) {
     addPart(P.challengeEntries(String(en.challengeId || '')), en.id, en.startedAt);
     addPart(P.studentChallengeEntries(String(en.studentId || '')), en.id, en.startedAt);
+  }
+  for (const sp of data.sub_payments || []) {
+    addPart(P.allPayments(), sp.id, sp.createdAt);
+    addPart(P.schoolPayments(String(sp.schoolId || '')), sp.id, sp.createdAt);
   }
   for (const q of data.questions || []) {
     addPart(P.teacherQuestions(String(q.teacherId || '')), q.id, q.createdAt);
@@ -2070,6 +2303,7 @@ const routes: RouterRoutes = {
       }
       if (school.status === 'suspended') return error('This school’s account is paused. Please contact your school.', 403);
       if (school.status !== 'approved') return error('This school is not open on the portal yet.', 403);
+      if (!(await schoolSub(school)).active) return error(EXPIRED_LEARNER, 403);
       return json({ school: { id: school.id, name: school.name }, streams: await getStreams(school.id) });
     },
   ],
@@ -2089,6 +2323,7 @@ const routes: RouterRoutes = {
         school: school ? { id: school.id, name: school.name, status: school.status } : null,
         streams: open && school ? await getStreams(school.id) : [],
         myStreamIds: a.streamIds,
+        subscription: open && school ? await schoolSub(school) : null,
         principalRequest: a.principalSchool
           ? {
               schoolName: a.principalSchool.name,
@@ -2162,9 +2397,223 @@ const routes: RouterRoutes = {
       });
       if (!ok) return error('School not found.', 404);
       dropSchool(ctx.params.id);
-      const school = await getSchool(ctx.params.id, true);
+      let school = await getSchool(ctx.params.id, true);
+      if (school && status === 'approved' && !school.trialUntil && !school.paidUntil) {
+        const b = await getBilling(true);
+        if (b.enforced) {
+          await wUpdate('schools', [{ id: school.id, record: { trialUntil: new Date(Date.now() + b.trialDays * DAY_MS).toISOString() } }], {
+            patch: true,
+          });
+          dropSchool(school.id);
+          school = await getSchool(school.id, true);
+        }
+      }
       await audit(ctx.user?.email || '', `School ${status}`, school ? school.name : ctx.params.id);
       return json({ ok: true });
+    },
+  ],
+
+
+  // ---------- subscriptions ----------
+
+  'GET /api/billing': [
+    requireAuth(),
+    async ctx => {
+      const a = await billingPrincipal(ctx);
+      if ('statusCode' in a) return a;
+      const p = a;
+      let payments = await paymentsIn(P.schoolPayments(p.principalSchool.id), 20);
+      const waiting = payments.filter(x => x.status === 'pending').slice(0, 3);
+      if (waiting.length) {
+        for (const w of waiting) await settlePayment(w);
+        payments = await paymentsIn(P.schoolPayments(p.principalSchool.id), 20);
+      }
+      const b = await getBilling();
+      const school = await getSchool(p.principalSchool.id, true);
+      return json({
+        subscription: subInfo(school, b),
+        prices: { monthly: b.monthly, yearly: b.yearly },
+        mpesaReady: mpesaReady(),
+        testMode: simulated(),
+        phone: school ? school.phone : '',
+        payments: payments.map(publicPayment),
+      });
+    },
+  ],
+
+  'POST /api/billing/pay': [
+    requireAuth(),
+    async ctx => {
+      const a = await billingPrincipal(ctx);
+      if ('statusCode' in a) return a;
+      const p = a;
+      const b = bodyOf(ctx);
+      const plan: SubPlan = b.plan === 'year' ? 'year' : 'month';
+      const billing = await getBilling(true);
+      const amount = plan === 'year' ? billing.yearly : billing.monthly;
+      if (!amount || amount < 1) return error('The site owner has not set the subscription prices yet.', 400);
+      if (!mpesaReady()) return error('M-Pesa payments are not switched on yet. Please contact the site owner.', 400);
+      const phone = normPhone(b.phone);
+      if (!phone) return error('Enter a Safaricom number, for example 0712 345 678.', 400);
+      const school = p.principalSchool;
+      const recent = (await paymentsIn(P.schoolPayments(school.id), 5)).find(
+        x => x.status === 'pending' && Date.now() - msOf(x.createdAt) < 60 * 1000
+      );
+      if (recent) return error('A payment prompt was sent less than a minute ago. Check the phone, or wait a minute and try again.', 429);
+      const id = randomUUID();
+      const createdAt = nowIso();
+      const rec: SubPaymentRec = {
+        schoolId: school.id,
+        schoolName: school.name,
+        plan,
+        amount,
+        phone,
+        method: 'mpesa',
+        checkoutId: '',
+        status: 'pending',
+        receipt: '',
+        message: '',
+        days: 0,
+        by: p.email,
+        createdAt,
+        paidAt: '',
+        paidUntil: '',
+      };
+      await wAdd('sub_payments', [{ id, ...rec }]);
+      await addPointers([P.schoolPayments(school.id), P.allPayments()], id, createdAt);
+      try {
+        const stk = await initiateStk(amount, phone, 'HLP' + school.id.slice(0, 6).toUpperCase());
+        await wUpdate('sub_payments', [{ id, record: { checkoutId: stk.id } }], { patch: true });
+      } catch (e) {
+        const message = e instanceof Error ? e.message : 'M-Pesa could not send the prompt.';
+        await wUpdate('sub_payments', [{ id, record: { status: 'failed', message } }], { patch: true });
+        return error(`${message} Please try again.`, 502);
+      }
+      const saved = await loadPayment(id);
+      return json({ payment: saved ? publicPayment(saved) : null });
+    },
+  ],
+
+  'POST /api/billing/check': [
+    requireAuth(),
+    async ctx => {
+      const a = await billingPrincipal(ctx);
+      if ('statusCode' in a) return a;
+      const p = a;
+      const pay = await loadPayment(str(bodyOf(ctx).id, 100));
+      if (!pay || pay.schoolId !== p.principalSchool.id) return error('Payment not found.', 404);
+      const done = await settlePayment(pay);
+      const school = await getSchool(p.principalSchool.id, true);
+      return json({ payment: publicPayment(done), subscription: subInfo(school, await getBilling()) });
+    },
+  ],
+
+  'GET /api/owner/billing': [
+    requireAuth(),
+    requireOwner,
+    async () => {
+      let payments = await paymentsIn(P.allPayments(), 100);
+      const waiting = payments.filter(x => x.status === 'pending' && Date.now() - msOf(x.createdAt) > 60 * 1000).slice(0, 5);
+      if (waiting.length) {
+        for (const w of waiting) await settlePayment(w);
+        payments = await paymentsIn(P.allPayments(), 100);
+      }
+      const b = await getBilling(true);
+      const schools = (await scanAll('schools'))
+        .map(raw => raw as unknown as SchoolRow)
+        .filter(s => s.status === 'approved' || s.status === 'suspended')
+        .map(s => ({ id: s.id, name: s.name, status: s.status, principalName: s.principalName, phone: s.phone, ...subInfo(s, b) }))
+        .sort((x, y) => x.name.localeCompare(y.name));
+      return json({
+        settings: b,
+        mpesa: { configured: megapayConfigured(), testMode: simulated() },
+        schools,
+        payments: payments.map(publicPayment),
+      });
+    },
+  ],
+
+  'POST /api/owner/billing/settings': [
+    requireAuth(),
+    requireOwner,
+    async ctx => {
+      const b = bodyOf(ctx);
+      const num = (v: unknown, max: number) => {
+        const n = Math.round(Number(v));
+        return Number.isFinite(n) && n >= 0 && n <= max ? n : -1;
+      };
+      const monthly = num(b.monthly, 1000000);
+      const yearly = num(b.yearly, 10000000);
+      const trialDays = num(b.trialDays, 365);
+      const startDays = num(b.startDays, 365);
+      if (monthly < 0 || yearly < 0) return error('Enter the prices in shillings, as whole numbers.', 400);
+      if (trialDays < 0 || startDays < 0) return error('Enter the free days as a number from 0 to 365.', 400);
+      const enforced = b.enforced === true;
+      if (enforced && (monthly < 1 || yearly < 1)) return error('Set both the monthly and the yearly price before requiring payment.', 400);
+      const old = await getBilling(true);
+      const next: BillingSettings = { monthly, yearly, trialDays, startDays, enforced, startedAt: old.startedAt };
+      let started = 0;
+      if (enforced && !old.enforced) {
+        const now = Date.now();
+        next.startedAt = new Date(now).toISOString();
+        const until = new Date(now + startDays * DAY_MS).toISOString();
+        for (const raw of await scanAll('schools')) {
+          const s = raw as unknown as SchoolRow;
+          if (s.status !== 'approved' && s.status !== 'suspended') continue;
+          if (Math.max(msOf(s.trialUntil), msOf(s.paidUntil)) > now + startDays * DAY_MS) continue;
+          if (msOf(s.paidUntil) > now) continue;
+          await wUpdate('schools', [{ id: s.id, record: { trialUntil: until } }], { patch: true });
+          dropSchool(s.id);
+          started++;
+        }
+      }
+      await wUpdate('settings', [{ id: BILLING_ID, record: next }]);
+      cacheDrop('billing');
+      await audit(
+        ctx.user?.email || '',
+        'Subscription settings saved',
+        `KES ${monthly}/month, KES ${yearly}/year, ${trialDays} free days for new schools, payment ${enforced ? 'required' : 'not required'}${started ? `; ${started} schools given ${startDays} free days` : ''}`
+      );
+      return json({ ok: true, started });
+    },
+  ],
+
+  'POST /api/owner/billing/extend': [
+    requireAuth(),
+    requireOwner,
+    async ctx => {
+      const b = bodyOf(ctx);
+      const days = Math.round(Number(b.days));
+      if (!Number.isFinite(days) || days < 1 || days > 730) return error('Enter the number of days, from 1 to 730.', 400);
+      const school = await getSchool(str(b.schoolId, 100), true);
+      if (!school) return error('School not found.', 404);
+      const until = await extendSchool(school.id, base => new Date(base + days * DAY_MS).toISOString());
+      const id = randomUUID();
+      const at = nowIso();
+      const note = str(b.note, 200);
+      await wAdd('sub_payments', [
+        {
+          id,
+          schoolId: school.id,
+          schoolName: school.name,
+          plan: 'free',
+          amount: 0,
+          phone: '',
+          method: 'owner',
+          checkoutId: '',
+          status: 'paid',
+          receipt: '',
+          message: note || `${days} days added by the site owner`,
+          days,
+          by: ctx.user?.email || '',
+          createdAt: at,
+          paidAt: at,
+          paidUntil: until,
+        },
+      ]);
+      await addPointers([P.schoolPayments(school.id), P.allPayments()], id, at);
+      await audit(ctx.user?.email || '', 'Subscription days added', `${school.name}: ${days} days, now until ${until.slice(0, 10)}`);
+      return json({ ok: true, until });
     },
   ],
 
@@ -4139,6 +4588,7 @@ const routes: RouterRoutes = {
       const b = bodyOf(ctx);
       const school = await getSchool(str(b.schoolId, 100));
       if (!school || school.status !== 'approved') return error('This school is not open on the portal right now.', 403);
+      if (!(await schoolSub(school)).active) return error(EXPIRED_LEARNER, 403);
       const adm = normAdm(b.admissionNo);
       const streamId = str(b.streamId, 100);
       const pin = str(b.pin, 20);
@@ -4553,6 +5003,7 @@ const routes: RouterRoutes = {
       const b = bodyOf(ctx);
       const school = await getSchool(str(b.schoolId, 100));
       if (!school || school.status !== 'approved') return error('This school is not open on the portal right now.', 403);
+      if (!(await schoolSub(school)).active) return error(EXPIRED_LEARNER, 403);
       const adm = normAdm(b.admissionNo);
       const streamId = str(b.streamId, 100);
       if (!adm) return error('Enter your admission number.', 400);
@@ -5011,6 +5462,11 @@ export const nightlyBackup = async () => {
     await cleanupStaleUploads();
   } catch (e) {
     console.error('upload clean-up failed', e);
+  }
+  try {
+    await billingNightly();
+  } catch (e) {
+    console.error('subscription check failed', e);
   }
   try {
     await cleanupHousekeeping();

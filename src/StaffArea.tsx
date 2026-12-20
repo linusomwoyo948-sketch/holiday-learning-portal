@@ -16,6 +16,7 @@ import PrincipalOverview from './PrincipalOverview';
 import PromoteStudents from './PromoteStudents';
 import StaffAlerts from './StaffAlerts';
 import Challenges from './Challenges';
+import Subscription, { subLine, type SubInfo } from './Subscription';
 import { useSiteName } from './site';
 
 const Owner = lazy(() => import('./Owner'));
@@ -42,6 +43,7 @@ type Me = {
   school: SchoolInfo | null;
   streams: Stream[];
   myStreamIds: string[];
+  subscription: SubInfo | null;
   principalRequest: PrincipalRequest | null;
 };
 
@@ -92,8 +94,12 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
 
   const role = me?.role;
   const isPrincipal = role === 'principal';
+  const sub = me?.subscription || null;
+  const closed = !!sub && sub.required && !sub.active;
   const tabs = isPrincipal
-    ? ['Overview', 'Teachers', 'School setup', 'Move students up', 'Announcements']
+    ? closed
+      ? ['Subscription']
+      : ['Overview', 'Teachers', 'School setup', 'Move students up', 'Announcements', 'Subscription']
     : ['Materials', 'Assignments', 'Exams', 'Challenges', 'Students', 'Mark sheet', 'Announcements', 'Questions'];
   const activeTab = tabs.includes(tab) ? tab : tabs[0];
   const myStreams = me ? me.streams.filter((s) => me.myStreamIds.includes(s.id)) : [];
@@ -115,11 +121,40 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
         <Owner />
       </Suspense>
     );
+  } else if (me.role === 'approved' && closed) {
+    content = (
+      <Card>
+        <div className='flex items-start gap-3'>
+          <Clock className='mt-0.5 h-6 w-6 shrink-0 text-red-600' />
+          <div>
+            <h2 className='text-lg font-bold text-slate-900'>Your school’s subscription has ended</h2>
+            <p className='mt-1 text-sm text-slate-600'>
+              The principal can renew it from the Subscription tab. Your materials, exams and marks are kept and will be
+              here again as soon as it is renewed.
+            </p>
+            <Btn variant='secondary' className='mt-3' onClick={load}>
+              <RefreshCw className='h-4 w-4' />
+              Check again
+            </Btn>
+          </div>
+        </div>
+      </Card>
+    );
   } else if (me.role === 'principal' || me.role === 'approved') {
     content = (
       <div>
         <p className='text-sm text-slate-500'>Welcome</p>
         <h1 className='text-xl font-bold text-slate-900'>{me.name}</h1>
+        {isPrincipal && sub && sub.required && (closed || sub.daysLeft <= 7) && activeTab !== 'Subscription' && (
+          <div className='mt-3'>
+            <Alert kind={closed ? 'error' : 'info'}>
+              {subLine(sub)}{' '}
+              <button type='button' className='font-semibold underline' onClick={() => setTab('Subscription')}>
+                Renew now
+              </button>
+            </Alert>
+          </div>
+        )}
         <nav className='mb-6 mt-4 flex gap-1 overflow-x-auto border-b border-slate-200'>
           {tabs.map((t) => (
             <button
@@ -161,6 +196,14 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
         {activeTab === 'Questions' && <TeacherQuestions allStreams={me.streams} />}
         {activeTab === 'Mark sheet' && <MarkSheet streams={myStreams} />}
         {activeTab === 'Challenges' && <Challenges defaultSubject={firstSubject} />}
+        {activeTab === 'Subscription' && (
+          <Subscription
+            onChanged={() => {
+              setTab('Subscription');
+              load();
+            }}
+          />
+        )}
       </div>
     );
   } else if (me.role === 'pending') {
