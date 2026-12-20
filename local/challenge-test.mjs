@@ -95,7 +95,8 @@ check((await call('POST', `/api/student/challenges/${cid}/board`, { token: paren
 const board = (await call('POST', `/api/student/challenges/${cid}/board`, { token: A.tokens[0] })).data;
 check(board.entries === 3 && board.learners[0].firstName === 'Chebet' && board.learners[0].schoolName === 'School B', 'the leaderboard ranks the top scorer first');
 check(board.myRank === 2 || board.myRank === 3, `a learner sees their own rank (${board.myRank})`);
-const boardText = JSON.stringify(board);
+// Only the learner and school rows: random ids elsewhere can contain letters like "a1".
+const boardText = JSON.stringify({ learners: board.learners, schools: board.schools });
 check(!boardText.includes('Kiprono') && !boardText.includes('Wanjiru') && !boardText.includes('b1') && !boardText.includes('a1') && !boardText.includes('studentId'), 'the leaderboard shows first names and schools only, no surnames or admission numbers');
 check(board.schools[0].schoolName === 'School B' && board.schools[0].averagePercent === 100 && board.schools[1].entries === 2, 'schools are ranked by average score');
 check(board.challenge.questions === undefined, 'answers stay hidden while the challenge is open');

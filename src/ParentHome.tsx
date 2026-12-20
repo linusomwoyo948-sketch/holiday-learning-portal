@@ -5,10 +5,11 @@ import { Alert, Btn, Card, inputCls, labelCls, Spinner, TopBar } from './ui';
 import ReportCard from './ReportCard';
 import StudentNotices from './StudentNotices';
 import StudentChallenges from './StudentChallenges';
+import Library from './Library';
 import WelcomeBanner from './WelcomeBanner';
 import { useSiteName } from './site';
 
-type Tab = 'report' | 'assignments' | 'exams' | 'challenges' | 'notices';
+type Tab = 'report' | 'assignments' | 'exams' | 'challenges' | 'library' | 'notices';
 type Check = 'done' | 'not_done' | 'none';
 type FileInfo = { path: string; name: string; size: number; url?: string };
 
@@ -438,6 +439,7 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
     { key: 'report', label: 'Report card' },
     { key: 'exams', label: 'Exams' },
     { key: 'challenges', label: 'Challenges' },
+    { key: 'library', label: 'Library' },
     { key: 'notices', label: 'Notices' },
   ];
 
@@ -482,6 +484,7 @@ export default function ParentHome({ session, onSignOut }: { session: StudentSes
         {tab === 'assignments' && <ParentAssignments session={session} onExpired={onSignOut} />}
         {tab === 'exams' && <ParentExams session={session} onExpired={onSignOut} />}
         {tab === 'challenges' && <StudentChallenges session={session} onExpired={onSignOut} readOnly />}
+        {tab === 'library' && <Library mode='learner' session={session} onExpired={onSignOut} />}
         {tab === 'notices' && <StudentNotices session={session} onExpired={onSignOut} />}
         </div>
       </main>

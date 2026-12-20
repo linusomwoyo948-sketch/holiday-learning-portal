@@ -83,6 +83,7 @@ const CANONICAL_TABLES = [
   'challenges',
   'challenge_entries',
   'sub_payments',
+  'library',
 ];
 
 // ===================== types =====================
@@ -417,6 +418,7 @@ const P = {
   studentChallengeEntries: (id: string) => `p_chal_s_${partKey(id)}`,
   schoolPayments: (id: string) => `p_subpay_s_${partKey(id)}`,
   allPayments: () => 'p_subpay_all',
+  schoolLibrary: (id: string) => `p_lib_${partKey(id)}`,
 };
 
 function chunkItems<T>(items: T[], maxCount = 400, maxBytes = 700000): T[][] {
@@ -1296,6 +1298,35 @@ async function materialsWithUrls(items: Array<MaterialRec & { id: string }>) {
   return attachUrls(items);
 }
 
+// ===================== library =====================
+// A school-wide collection of books, notes, past papers and links. Teachers add items;
+// every learner (and parent) in the school can browse it, whatever their class.
+
+const LIBRARY_KINDS = ['notes', 'book', 'past-paper', 'revision', 'video', 'other'] as const;
+type LibraryKind = (typeof LIBRARY_KINDS)[number];
+const LIBRARY_MAX = 600;
+
+type LibraryRec = {
+  schoolId: string;
+  teacherId: string;
+  teacherName: string;
+  title: string;
+  subject: string;
+  level: string;
+  kind: LibraryKind;
+  description: string;
+  link: string;
+  attachment: Attachment | null;
+  createdAt: string;
+};
+type LibraryRow = LibraryRec & { id: string };
+
+async function schoolLibrary(schoolId: string): Promise<LibraryRow[]> {
+  const ptrs = (await listPointers(P.schoolLibrary(schoolId))).sort(byNewest).slice(0, LIBRARY_MAX);
+  const rows = (await getMany<LibraryRec>('library', ptrs.map(x => x.id))).filter(r => schoolIdOf(r) === schoolId);
+  return (await attachUrls(rows.sort(byNewest))) as LibraryRow[];
+}
+
 // ===================== exams =====================
 
 function examPhase(e: { startAt: string; endAt: string }, now = Date.now()): 'upcoming' | 'open' | 'closed' {
@@ -1628,6 +1659,7 @@ async function buildFull(writePartitions: boolean): Promise<Snapshot> {
     addPart(P.challengeEntries(String(en.challengeId || '')), en.id, en.startedAt);
     addPart(P.studentChallengeEntries(String(en.studentId || '')), en.id, en.startedAt);
   }
+  for (const li of data.library || []) addPart(P.schoolLibrary(sidOf(li)), li.id, li.createdAt);
   for (const sp of data.sub_payments || []) {
     addPart(P.allPayments(), sp.id, sp.createdAt);
     addPart(P.schoolPayments(String(sp.schoolId || '')), sp.id, sp.createdAt);
@@ -2154,6 +2186,7 @@ async function deleteSchoolStep(job: SchoolDeleteJob): Promise<boolean> {
   if (job.principalUserId) {
     if (!(await drainList(P.authorAnnouncements(job.principalUserId), deadline, ids => deleteRecordsWithFiles('announcements', ids, S), job))) return false;
   }
+  if (!(await drainList(P.schoolLibrary(S), deadline, ids => deleteRecordsWithFiles('library', ids, S), job))) return false;
   if (!(await drainList(P.schoolTeachers(S), deadline, async () => 0, job))) return false;
   await wDelete('catalog', [catalogId(S)]);
   await wDelete('stats', [S]);
@@ -2413,6 +2446,97 @@ const routes: RouterRoutes = {
     },
   ],
 
+
+
+  // ---------- library ----------
+
+  'GET /api/library': [
+    requireAuth(),
+    async ctx => {
+      const a = await announcerActor(ctx);
+      if ('statusCode' in a) return a;
+      const schoolId = a.principalSchool ? a.principalSchool.id : a.school ? a.school.id : '';
+      const isPrincipal = !!a.principalSchool;
+      const items = await schoolLibrary(schoolId);
+      return json({
+        levels: CHALLENGE_LEVELS,
+        items: items.map(i => ({ ...i, canDelete: isPrincipal || i.teacherId === a.userId })),
+      });
+    },
+  ],
+
+  'POST /api/library': [
+    requireAuth(),
+    async ctx => {
+      const actor = await staffActor(ctx);
+      if ('statusCode' in actor) return actor;
+      const b = bodyOf(ctx);
+      const title = str(b.title, 200);
+      const subject = str(b.subject, 80);
+      const level = str(b.level, 40);
+      const kind = str(b.kind, 20) as LibraryKind;
+      const description = str(b.description, 2000);
+      const link = safeLink(str(b.link, 500));
+      if (!title) return error('Give the item a title.', 400);
+      if (!subject) return error('Enter the subject.', 400);
+      if (!CHALLENGE_LEVELS.includes(level)) return error('Choose the class level.', 400);
+      if (!LIBRARY_KINDS.includes(kind)) return error('Choose what kind of item this is.', 400);
+      if (link === null) return error('Links must start with http:// or https:// and contain no spaces.', 400);
+      const hasFile = hasUpload((b.file && typeof b.file === 'object' ? b.file : null) as Rec | null);
+      if (!link && !hasFile) return error('Attach a file or add a link.', 400);
+      const schoolId = actor.school ? actor.school.id : LEGACY_SCHOOL_ID;
+      const count = (await listIds(P.schoolLibrary(schoolId))).length;
+      if (count >= 2000) return error('The library is full. Remove old items before adding new ones.', 400);
+      const id = randomUUID();
+      const attachment = await saveUpload(b.file, `library/${id}`, teacherOwner(actor.userId));
+      if (typeof attachment === 'string') return error(attachment, 400);
+      const rec: LibraryRec = {
+        schoolId,
+        teacherId: actor.userId,
+        teacherName: actor.name,
+        title,
+        subject,
+        level,
+        kind,
+        description,
+        link,
+        attachment,
+        createdAt: nowIso(),
+      };
+      const [added] = await wAdd('library', [{ id, ...rec }]);
+      if (!added) return error('Could not save the item. Please try again.', 500);
+      await addPointers([P.schoolLibrary(schoolId)], id, rec.createdAt);
+      await bumpUsage(schoolId, 'posts');
+      return json({ item: { id, ...rec } });
+    },
+  ],
+
+  'DELETE /api/library/:id': [
+    requireAuth(),
+    async ctx => {
+      const a = await announcerActor(ctx);
+      if ('statusCode' in a) return a;
+      const id = ctx.params.id;
+      const [item] = await db.get<LibraryRec>('library', [id], { consistent: true });
+      if (!item) return error('Item not found.', 404);
+      const schoolId = a.principalSchool ? a.principalSchool.id : a.school ? a.school.id : '';
+      if (schoolIdOf(item) !== schoolId) return error('Item not found.', 404);
+      if (!a.principalSchool && item.teacherId !== a.userId) return error('You can only remove items you added.', 403);
+      if (item.attachment?.path) await deleteFiles([item.attachment.path]);
+      await wDelete('library', [id]);
+      await removePointers([P.schoolLibrary(schoolId)], id);
+      await audit(a.email, 'Library item removed', `${item.title} (${item.subject})`);
+      return json({ ok: true });
+    },
+  ],
+
+  'POST /api/student/library': [
+    async ctx => {
+      const student = await studentFromToken(str(bodyOf(ctx).token, 200));
+      if (!student) return sessionError();
+      return json({ levels: CHALLENGE_LEVELS, items: await schoolLibrary(student.schoolId) });
+    },
+  ],
 
   // ---------- subscriptions ----------
 

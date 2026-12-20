@@ -13,6 +13,7 @@ import ParentPinCard from './ParentPinCard';
 import QuestionBox from './QuestionBox';
 import ExamTaker from './ExamTaker';
 import StudentChallenges from './StudentChallenges';
+import Library from './Library';
 import WelcomeBanner from './WelcomeBanner';
 import { useSiteName } from './site';
 
@@ -22,7 +23,7 @@ type Props = {
   onSignOut: () => void;
 };
 
-type Tab = 'materials' | 'assignments' | 'exams' | 'challenges' | 'report' | 'notices';
+type Tab = 'materials' | 'library' | 'assignments' | 'exams' | 'challenges' | 'report' | 'notices';
 
 export default function StudentHome({ session, schoolName, onSignOut }: Props) {
   const siteName = useSiteName();
@@ -97,6 +98,7 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
 
   const tabs: Array<{ key: Tab; label: string }> = [
     { key: 'materials', label: 'Learning materials' },
+    { key: 'library', label: 'Library' },
     { key: 'assignments', label: 'Assignments' },
     { key: 'exams', label: 'Exams' },
     { key: 'challenges', label: 'Challenges' },
@@ -105,7 +107,9 @@ export default function StudentHome({ session, schoolName, onSignOut }: Props) {
   ];
 
   let body;
-  if (tab === 'assignments') {
+  if (tab === 'library') {
+    body = <Library mode='learner' session={session} onExpired={onSignOut} />;
+  } else if (tab === 'assignments') {
     body = <StudentAssignments session={session} schoolName={schoolName || siteName} onExpired={onSignOut} />;
   } else if (tab === 'report') {
     body = (

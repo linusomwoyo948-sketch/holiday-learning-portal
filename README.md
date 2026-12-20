@@ -208,3 +208,14 @@ The site owner sets everything on the owner page under **School subscriptions**:
 When a school's free or paid period ends, its teachers, learners and parents cannot use the portal until the principal renews. Nothing is deleted. A payment made early starts when the current period ends. The owner can add free days to any school. Principals get phone reminders 7, 3 and 1 days before the end date, and when it ends.
 
 Test: `node local/billing-test.mjs` against an empty local test server. Payments are simulated there, and a phone number ending in 1 simulates a cancelled payment.
+
+## School library
+
+Each school has a **Library** tab: a school-wide collection of notes, books, past papers, revision material, videos and other links. It is separate from **Materials**, which a teacher posts to particular classes.
+
+- **Teachers** add items with a title, subject, class level (or "All levels"), kind, optional description, and a file (up to 20 MB) or a link. They can remove their own items.
+- **Principals** see the whole library and can remove any item.
+- **Learners and parents** in the school can browse, search and filter by subject, level and kind, then open the file or link. Other schools cannot see it.
+- Deleting a school also deletes its library items and files. Library items are included in backups.
+
+Test: `node local/library-test.mjs` against an empty local test server.

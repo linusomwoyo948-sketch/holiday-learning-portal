@@ -16,6 +16,7 @@ import PrincipalOverview from './PrincipalOverview';
 import PromoteStudents from './PromoteStudents';
 import StaffAlerts from './StaffAlerts';
 import Challenges from './Challenges';
+import Library from './Library';
 import Subscription, { subLine, type SubInfo } from './Subscription';
 import { useSiteName } from './site';
 
@@ -99,8 +100,8 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
   const tabs = isPrincipal
     ? closed
       ? ['Subscription']
-      : ['Overview', 'Teachers', 'School setup', 'Move students up', 'Announcements', 'Subscription']
-    : ['Materials', 'Assignments', 'Exams', 'Challenges', 'Students', 'Mark sheet', 'Announcements', 'Questions'];
+      : ['Overview', 'Teachers', 'School setup', 'Move students up', 'Announcements', 'Library', 'Subscription']
+    : ['Materials', 'Library', 'Assignments', 'Exams', 'Challenges', 'Students', 'Mark sheet', 'Announcements', 'Questions'];
   const activeTab = tabs.includes(tab) ? tab : tabs[0];
   const myStreams = me ? me.streams.filter((s) => me.myStreamIds.includes(s.id)) : [];
   const firstSubject = (me?.teacher?.subjects || '').split(',')[0].trim();
@@ -196,6 +197,7 @@ export default function StaffArea({ onSignOut }: { onSignOut: () => void }) {
         {activeTab === 'Questions' && <TeacherQuestions allStreams={me.streams} />}
         {activeTab === 'Mark sheet' && <MarkSheet streams={myStreams} />}
         {activeTab === 'Challenges' && <Challenges defaultSubject={firstSubject} />}
+        {activeTab === 'Library' && <Library mode={isPrincipal ? 'principal' : 'teacher'} defaultSubject={firstSubject} />}
         {activeTab === 'Subscription' && (
           <Subscription
             onChanged={() => {
